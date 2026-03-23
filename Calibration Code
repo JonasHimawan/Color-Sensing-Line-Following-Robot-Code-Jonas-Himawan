@@ -1,0 +1,400 @@
+/* ************************************************************************************************* */
+// EE 201: SPID Line-Following Robot
+/* ************************************************************************************************* */
+
+// This program controls a line-following robot using seven light sensors and PID control.
+// The robot calibrates sensor readings for white and black surfaces, reads user-adjustable
+// potentiometers for speed and PID gains, computes the robot's position error relative to
+// the line, and adjusts motor speeds to steer back toward the center.
+
+// ************************************************************************************************* //
+// Required libraries for motor control
+
+#include <Wire.h>
+#include <Adafruit_MotorShield.h>
+
+Adafruit_MotorShield AFMS = Adafruit_MotorShield();
+
+// Motor assignments:
+// Motor1 is mounted on the left side of the robot.
+// Motor2 is mounted on the right side of the robot.
+Adafruit_DCMotor *Motor1 = AFMS.getMotor(1);
+Adafruit_DCMotor *Motor2 = AFMS.getMotor(2);
+
+// Nominal motor speeds used when the robot is centered on the line.
+// These act as the baseline forward speeds before PID corrections are added.
+const int M1Sp = 50;
+const int M2Sp = 50;
+
+// ************************************************************************************************* //
+// Potentiometer input pins
+
+// These potentiometers let the user tune speed and PID gains in real time.
+const int S_pin = A0; // speed adjustment
+const int P_pin = A1; // proportional gain
+const int I_pin = A2; // integral gain
+const int D_pin = A3; // derivative gain
+
+// Maximum scaling values for each control setting.
+// The actual knob readings are mapped from 0–1023 into these ranges.
+const float speed       = 100;
+const float proportion  = 50;
+const float integral    = 0;
+const float derivative  = 50;
+
+// Number of sensor readings averaged during white and black calibration.
+// Averaging improves consistency by reducing noise.
+const int numMeas = 40;
+
+// Current mapped potentiometer readings
+int SpRead = 0; // speed increase from knob
+int kPRead = 0; // proportional gain from knob
+int kIRead = 0; // integral gain from knob
+int kDRead = 0; // derivative gain from knob
+
+// ************************************************************************************************* //
+// Light sensor configuration
+
+// These seven analog pins are connected to the line sensors from left to right.
+int LDR_Pin[7] = {A8,
+                  A9,
+                  A10,
+                  A11,
+                  A12,
+                  A13,
+                  A14};
+
+// This array stores the current mapped sensor values after calibration.
+int LDR[7];
+
+// Indicator LED pin used during calibration to guide setup timing.
+int led_Pin = 53;
+
+// ************************************************************************************************* //
+// Calibration variables
+
+// Mn stores each sensor's average reading over a white surface.
+// Mx stores each sensor's average reading over a black surface.
+float Mn[7];
+float Mx[7];
+
+// Temporary floating-point storage used while accumulating calibration samples.
+float LDRf[7] = {0.,0.,0.,0.,0.,0.,0.};
+
+// Variables used when computing line position and error.
+int MxRead;          // largest sensor reading in the current scan
+int MxIndex;         // index of the strongest sensor relative to center
+float AveRead;       // average of all sensor readings
+int CriteriaForMax;  // threshold used to verify line detection
+float WeightedAve;   // weighted position estimate of the detected line
+
+// Variables used by the error calculation logic.
+int im0, im1, im2;
+
+// ************************************************************************************************* //
+// Motor control and PID variables
+
+int M1SpeedtoMotor, M2SpeedtoMotor; // final motor commands sent to motors
+int Turn;                           // PID correction term
+int M1P = 0, M2P = 0;               // motor-specific speed corrections
+float error;                        // current line position error
+int lasterror = 0;                  // previous error for derivative term
+int sumerror = 0;                   // accumulated error for integral term
+float kP, kI, kD;                   // active PID gains after scaling
+
+// ************************************************************************************************* //
+// setup - runs once at startup
+
+void setup() {
+  Serial.begin(9600);   // starts serial communication for debugging output
+  AFMS.begin();         // initializes the motor shield
+
+  pinMode(led_Pin, OUTPUT); // sets the indicator LED as an output
+
+  Calibrate(); // records white and black reference values for each sensor
+
+  ReadPotentiometers(); // reads the initial user-selected speed and PID settings
+
+  delay(2000); // gives time to place the robot on the track before motion begins
+
+  RunMotors(); // starts both motors using nominal speed plus any speed adjustment
+}
+
+// ************************************************************************************************* //
+// loop - repeats continuously during operation
+
+void loop() {
+  // These functions update control inputs, read sensors, calculate error,
+  // apply PID correction, and optionally print diagnostic data.
+
+  ReadPotentiometers();
+  ReadPhotoResistors();
+  CalcError();
+  PID_Turn();
+  RunMotors();
+  Print();
+}
+
+// ************************************************************************************************* //
+// Quickly blink the indicator LED
+
+void fastBlink() {
+  digitalWrite(led_Pin, HIGH);
+  delay(100);
+
+  digitalWrite(led_Pin, LOW);
+  delay(100);
+}
+
+// ************************************************************************************************* //
+// Slowly blink the indicator LED
+
+void slowBlink() {
+  digitalWrite(led_Pin, HIGH);
+  delay(100);
+
+  digitalWrite(led_Pin, LOW);
+  delay(900);
+}
+
+// ************************************************************************************************* //
+// Calibrate sensors for white and black surfaces
+
+void Calibrate() {
+  // Give the user time to place the robot over a white surface.
+  for (int calii = 0; calii < 4; calii++) {
+    slowBlink();
+  }
+
+  // Collect multiple readings from each sensor over the white surface.
+  for (int calii = 0; calii < numMeas; calii++) {
+    fastBlink();
+
+    for (int ci = 0; ci < 7; ci++) {
+      LDRf[ci] = LDRf[ci] + (float) analogRead(LDR_Pin[ci]);
+      delay(2);
+    }
+  }
+
+  // Compute the average white reading for each sensor.
+  for (int cm = 0; cm < 7; cm++) {
+    Mn[cm] = round(LDRf[cm] / (float)numMeas);
+    LDRf[cm] = 0.;
+  }
+
+  // Give the user time to move the robot onto a black surface.
+  for (int calii = 0; calii < 10; calii++) {
+    slowBlink();
+  }
+
+  // Collect multiple readings from each sensor over the black surface.
+  for (int calii = 0; calii < numMeas; calii++) {
+    fastBlink();
+
+    for (int ci = 0; ci < 7; ci++) {
+      LDRf[ci] = LDRf[ci] + (float) analogRead(LDR_Pin[ci]);
+      delay(2);
+    }
+  }
+
+  // Compute the average black reading for each sensor.
+  for (int cm = 0; cm < 7; cm++) {
+    Mx[cm] = round(LDRf[cm] / (float)numMeas);
+    LDRf[cm] = 0.;
+  }
+}
+
+// ************************************************************************************************* //
+// Read and scale potentiometer values
+
+void ReadPotentiometers() {
+  // Each potentiometer reading is mapped from the raw analog range (0–1023)
+  // into a smaller range that sets the maximum useful control value.
+  SpRead = map(analogRead(S_pin), 0, 1023, 0, speed);
+  kPRead = map(analogRead(P_pin), 0, 1023, 0, proportion);
+  kIRead = map(analogRead(I_pin), 0, 1023, 0, integral);
+  kDRead = map(analogRead(D_pin), 0, 1023, 0, derivative);
+}
+
+// ************************************************************************************************* //
+// Command the motors using baseline speed, speed adjustment, and PID correction
+
+void RunMotors() {
+  // The final motor commands combine:
+  // 1) nominal baseline speed
+  // 2) user-selected speed increase
+  // 3) turning correction from the PID controller
+  M1SpeedtoMotor = min(M1Sp + SpRead + M1P, 255);
+  M2SpeedtoMotor = min(M2Sp + SpRead + M2P, 255);
+
+  Motor1->setSpeed(abs(M1SpeedtoMotor));
+  Motor2->setSpeed(abs(M2SpeedtoMotor));
+
+  // Positive speed drives forward; negative speed drives backward.
+  if (M1SpeedtoMotor > 0) {
+    Motor1->run(FORWARD);
+  } else {
+    Motor1->run(BACKWARD);
+  }
+
+  if (M2SpeedtoMotor > 0) {
+    Motor2->run(FORWARD);
+  } else {
+    Motor2->run(BACKWARD);
+  }
+}
+
+// ************************************************************************************************* //
+// Read line sensors and map each one onto a 0–100 scale
+
+void ReadPhotoResistors() {
+  // Each sensor is scaled using its white and black calibration values so
+  // all sensors report a comparable relative darkness level.
+  for (int Li = 0; Li < 7; Li = Li + 1) {
+    LDR[Li] = map(analogRead(LDR_Pin[Li]), Mn[Li], Mx[Li], 0, 100);
+    delay(2);
+  }
+}
+
+// ************************************************************************************************* //
+// Compute position error from the line sensor readings
+
+void CalcError() {
+  MxRead = -99;
+  AveRead = 0.0;
+
+  // Find the sensor with the strongest line reading and compute the average
+  // sensor response across the full array.
+  for (int i = 0; i < 7; i = i + 1) {
+    if (MxRead < LDR[i]) {
+      MxRead = LDR[i];
+      MxIndex = -1 * (i - 3);
+      im1 = (float)i;
+    }
+    AveRead = AveRead + (float)LDR[i] / 7.;
+  }
+
+  // Require the strongest sensor to stand out clearly before treating it as
+  // a valid line detection.
+  CriteriaForMax = 2;
+  if (MxRead > CriteriaForMax * AveRead) {
+    // If the strongest sensor is not on an edge, use the strongest sensor and
+    // its neighbors to compute a weighted line position.
+    if (im1 != 0 && im1 != 6) {
+      im0 = im1 - 1;
+      im2 = im1 + 1;
+      WeightedAve = ((float)(LDR[im0] * im0 + LDR[im1] * im1 + LDR[im2] * im2)) /
+                    ((float)(LDR[im0] + LDR[im1] + LDR[im2]));
+      error = -1 * (WeightedAve - 3);
+    }
+    // Edge case: strongest sensor is the far-left sensor.
+    else if (im1 == 0) {
+      im2 = im1 + 1;
+      WeightedAve = ((float)(LDR[im1] * im1 + LDR[im2] * im2)) /
+                    ((float)(LDR[im1] + LDR[im2]));
+      error = -1 * (WeightedAve - 3);
+    }
+    // Edge case: strongest sensor is the far-right sensor.
+    else if (im1 == 6) {
+      im0 = im1 - 1;
+      WeightedAve = ((float)(LDR[im0] * im0 + LDR[im1] * im1)) /
+                    ((float)(LDR[im0] + LDR[im1]));
+      error = -1 * (WeightedAve - 3);
+    }
+  }
+
+  // If error becomes invalid, reuse the previous valid error.
+  if (isnan(error)) {
+    error = lasterror;
+  } else {
+    error = error;
+  }
+}
+
+// ************************************************************************************************* //
+// Apply PID control to compute the turning correction
+
+void PID_Turn() {
+  // Convert potentiometer readings into active PID gains.
+  kP = (float)kPRead;
+  kI = (float)kIRead;
+  kD = (float)kDRead;
+
+  // PID output combines:
+  // proportional response to current error,
+  // integral response to accumulated error,
+  // derivative response to change in error.
+  Turn = error * kP + sumerror * kI + (error - lasterror) * kD;
+
+  // Accumulate error for the integral term.
+  sumerror = sumerror + error;
+
+  // Limit the integral term to reduce wind-up.
+  if (sumerror > 5) {
+    sumerror = 5;
+  } else if (sumerror < -5) {
+    sumerror = -5;
+  }
+
+  // Save current error for the next derivative calculation.
+  lasterror = error;
+
+  // Apply opposite speed adjustments to the two motors so the robot turns.
+  if (Turn < 0) {
+    M1P = Turn;
+    M2P = -Turn;
+  } else if (Turn > 0) {
+    M1P = Turn;
+    M2P = -Turn;
+  } else {
+    M1P = 0;
+    M2P = 0;
+  }
+}
+
+// ************************************************************************************************* //
+// Print diagnostic values to the serial monitor
+
+void Print() {
+  // PID state
+  Serial.print(Turn); Serial.print(" ");
+  Serial.print(error); Serial.print(" ");
+  Serial.print(sumerror); Serial.print(" ");
+  Serial.print(lasterror); Serial.print(" ");
+
+  Serial.print("   |   ");
+
+  // Potentiometer-derived control settings
+  Serial.print(SpRead); Serial.print(" ");
+  Serial.print(kP); Serial.print(" ");
+  Serial.print(kI); Serial.print(" ");
+  Serial.print(kD); Serial.print(" ");
+
+  Serial.print("   |   ");
+
+  // Current sensor readings
+  Serial.print(LDR[0]); Serial.print(" ");
+  Serial.print(LDR[1]); Serial.print(" ");
+  Serial.print(LDR[2]); Serial.print(" ");
+  Serial.print(LDR[3]); Serial.print(" ");
+  Serial.print(LDR[4]); Serial.print(" ");
+  Serial.print(LDR[5]); Serial.print(" ");
+  Serial.print(LDR[6]); Serial.print(" ");
+
+  Serial.print("   |   ");
+
+  // Line detection summary
+  Serial.print(MxRead); Serial.print(" ");
+  Serial.print(MxIndex); Serial.print(" ");
+  Serial.print(error); Serial.print(" ");
+
+  Serial.print("   |   ");
+
+  // Final motor commands
+  Serial.print(M1SpeedtoMotor); Serial.print(" ");
+  Serial.println(M2SpeedtoMotor);
+
+  // This delay makes serial output easier to read, but it slows control response.
+  // Remove or comment it out when running the robot normally.
+  delay(200);
+}
