@@ -1,0 +1,342 @@
+/* ************************************************************************************************* */
+// * ECE 201: Line Following Robot with PID * //
+/* ************************************************************************************************* */
+// This is code for your PID controlled line following robot.
+//
+// Code Table of Contents
+// 1) Declare Variables
+// 2) Setup (Main)
+// 3) Loop (Main)
+// 4) Blink
+// 5) Calibration
+// 6) Read Potentiometers
+// 7) Run Motors
+// 8) Read Photoresistors
+// 9) Calculate Error
+// 10) PID Turn
+// 11) Print
+
+// ************************************************************************************************* //
+// Declare Variables
+
+// Variables and Libraries for Motor
+#include <Wire.h>
+#include <Adafruit_MotorShield.h>
+
+Adafruit_MotorShield AFMS = Adafruit_MotorShield();
+
+// Motors can be switched here (1) <--> (2)
+Adafruit_DCMotor *Motor1 = AFMS.getMotor(1); // left motor
+Adafruit_DCMotor *Motor2 = AFMS.getMotor(2); // right motor
+
+// Set Initial Speed of Motors
+const int M1Sp = 50;
+const int M2Sp = 50;
+
+// Variables for Potentiometer
+const int S_pin = A0; // speed control
+const int P_pin = A1; // proportional control
+const int I_pin = A2; // integral control
+const int D_pin = A3; // derivative control
+
+// User set SPID max values
+const int speed      = 100;
+const int proportion = 50;
+const int integral   = 0;
+const int derivative = 50;
+
+const int numMeas = 40; // number of calibration measurements
+
+// Initialize SPID values to zero
+int SpRead = 0; // Speed Increase
+int kPRead = 0; // proportional gain
+int kIRead = 0; // integral gain
+int kDRead = 0; // derivative gain
+
+// Variables for Light Sensors
+int LDR_Pin[7] = {
+  A8,
+  A9,
+  A10,
+  A11,
+  A12,
+  A13,
+  A14
+};
+
+int LDR[7]; // holds LDR readings
+
+// LED pin
+int led_Pin = 53;
+
+// Calibration Variables
+float Mn[7]; // minimum read values of every potentiometer
+float Mx[7]; // maximum read values of every potentiometer
+float LDRf[7] = {0., 0., 0., 0., 0., 0., 0.};
+
+int MxRead;
+int MxIndex;
+float AveRead;
+int CriteriaForMax;
+float WeightedAve;
+
+// Error calculation variables
+int im0, im1, im2;
+
+// Motor control variables
+int M1SpeedtoMotor, M2SpeedtoMotor;
+int Turn;
+int M1P = 0, M2P = 0;
+float error = 0;
+float lasterror = 0;
+float sumerror = 0;
+float kP, kI, kD;
+
+// ************************************************************************************************* //
+// setup - runs once
+void setup() {
+  Serial.begin(9600);
+  AFMS.begin();
+
+  pinMode(led_Pin, OUTPUT);
+
+  Calibrate();
+  ReadPotentiometers();
+
+  delay(2000); // Delay to ensure cart is properly placed before moving
+
+  RunMotors();
+}
+
+// ************************************************************************************************* //
+// loop - runs forever
+void loop() {
+  ReadPotentiometers();
+  ReadPhotoResistors();
+  CalcError();
+  PID_Turn();
+  RunMotors();
+  Print();
+}
+
+// ************************************************************************************************* //
+// function to quickly blink an LED
+void fastBlink() {
+  digitalWrite(led_Pin, HIGH);
+  delay(100);
+
+  digitalWrite(led_Pin, LOW);
+  delay(100);
+}
+
+// ************************************************************************************************* //
+// function to slowly blink an LED
+void slowBlink() {
+  digitalWrite(led_Pin, HIGH);
+  delay(100);
+
+  digitalWrite(led_Pin, LOW);
+  delay(900);
+}
+
+// ************************************************************************************************* //
+// function to calibrate
+void Calibrate() {
+  // wait to make sure cart is in position with sensors over a white surface
+  for (int calii = 0; calii < 4; calii++) {
+    slowBlink();
+  }
+
+  // White Calibration
+  for (int calii = 0; calii < numMeas; calii++) {
+    fastBlink();
+
+    for (int ci = 0; ci < 7; ci++) {
+      LDRf[ci] = LDRf[ci] + (float)analogRead(LDR_Pin[ci]);
+      delay(2);
+    }
+  }
+
+  // Find average of each LDR's read values
+  for (int cm = 0; cm < 7; cm++) {
+    Mn[cm] = round(LDRf[cm] / (float)numMeas);
+    LDRf[cm] = 0.;
+  }
+
+  // Wait to move from White to Black Surface
+  for (int calii = 0; calii < 10; calii++) {
+    slowBlink();
+  }
+
+  // Black Calibration
+  for (int calii = 0; calii < numMeas; calii++) {
+    fastBlink();
+
+    for (int ci = 0; ci < 7; ci++) {
+      LDRf[ci] = LDRf[ci] + (float)analogRead(LDR_Pin[ci]);
+      delay(2);
+    }
+  }
+
+  // Find average of each LDR's read values
+  for (int cm = 0; cm < 7; cm++) {
+    Mx[cm] = round(LDRf[cm] / (float)numMeas);
+    LDRf[cm] = 0.;
+  }
+}
+
+// ************************************************************************************************* //
+// function to read and map values from potentiometers
+void ReadPotentiometers() {
+  SpRead = map(analogRead(S_pin), 0, 1023, 0, speed);
+  kPRead = map(analogRead(P_pin), 0, 1023, 0, proportion);
+  kIRead = map(analogRead(I_pin), 0, 1023, 0, integral);
+  kDRead = map(analogRead(D_pin), 0, 1023, 0, derivative);
+}
+
+// ************************************************************************************************* //
+// function to start motors using nominal speed + speed addition from potentiometer
+void RunMotors() {
+  M1SpeedtoMotor = min(M1Sp + SpRead + M1P, 255);
+  M2SpeedtoMotor = min(M2Sp + SpRead + M2P, 255);
+
+  // lower clamp to avoid values below -255
+  M1SpeedtoMotor = max(M1SpeedtoMotor, -255);
+  M2SpeedtoMotor = max(M2SpeedtoMotor, -255);
+
+  Motor1->setSpeed(abs(M1SpeedtoMotor));
+  Motor2->setSpeed(abs(M2SpeedtoMotor));
+
+  // Motor 1 control
+  if (M1SpeedtoMotor >= 0) {
+    Motor1->run(FORWARD);
+  } else {
+    Motor1->run(BACKWARD);
+  }
+
+  // Motor 2 control
+  if (M2SpeedtoMotor >= 0) {
+    Motor2->run(FORWARD);
+  } else {
+    Motor2->run(BACKWARD);
+  }
+}
+
+// ************************************************************************************************* //
+// function to read photo resistors, map from 0 to 100
+void ReadPhotoResistors() {
+  for (int Li = 0; Li < 7; Li++) {
+    LDR[Li] = map(analogRead(LDR_Pin[Li]), (int)Mn[Li], (int)Mx[Li], 0, 100);
+    delay(2);
+  }
+}
+
+// ************************************************************************************************* //
+// Calculate error from photoresistor readings
+void CalcError() {
+  MxRead = -99;
+  AveRead = 0.0;
+
+  for (int i = 0; i < 7; i++) {
+    if (MxRead < LDR[i]) {
+      MxRead = LDR[i];
+      MxIndex = -1 * (i - 3);
+      im1 = i;
+    }
+    AveRead = AveRead + (float)LDR[i] / 7.0;
+  }
+
+  CriteriaForMax = 2;
+
+  if (MxRead > CriteriaForMax * AveRead) {
+    if (im1 != 0 && im1 != 6) {
+      im0 = im1 - 1;
+      im2 = im1 + 1;
+      WeightedAve = ((float)(LDR[im0] * im0 + LDR[im1] * im1 + LDR[im2] * im2)) /
+                    ((float)(LDR[im0] + LDR[im1] + LDR[im2]));
+      error = -1 * (WeightedAve - 3);
+    }
+    else if (im1 == 0) {
+      im2 = im1 + 1;
+      WeightedAve = ((float)(LDR[im1] * im1 + LDR[im2] * im2)) /
+                    ((float)(LDR[im1] + LDR[im2]));
+      error = -1 * (WeightedAve - 3);
+    }
+    else if (im1 == 6) {
+      im0 = im1 - 1;
+      WeightedAve = ((float)(LDR[im0] * im0 + LDR[im1] * im1)) /
+                    ((float)(LDR[im0] + LDR[im1]));
+      error = -1 * (WeightedAve - 3);
+    }
+  }
+
+  if (isnan(error)) {
+    error = lasterror;
+  }
+}
+
+// ************************************************************************************************* //
+// function to make a turn using PID control
+void PID_Turn() {
+  // Read values are scaled PID constants from potentiometers
+  kP = (float)kPRead;
+  kI = (float)kIRead;
+  kD = (float)kDRead;
+
+  // PID
+  Turn = (int)(error * kP + sumerror * kI + (error - lasterror) * kD);
+
+  sumerror = sumerror + error;
+
+  // prevents integrator wind-up
+  if (sumerror > 5) {
+    sumerror = 5;
+  } else if (sumerror < -5) {
+    sumerror = -5;
+  }
+
+  lasterror = error;
+
+  // One motor becomes slower and the other faster
+  M1P = Turn;
+  M2P = -Turn;
+}
+
+// ************************************************************************************************* //
+// function to print values of interest
+void Print() {
+  Serial.print(Turn); Serial.print(" ");
+  Serial.print(error); Serial.print(" ");
+  Serial.print(sumerror); Serial.print(" ");
+  Serial.print(lasterror); Serial.print(" ");
+
+  Serial.print("   |   ");
+
+  Serial.print(SpRead); Serial.print(" ");
+  Serial.print(kP); Serial.print(" ");
+  Serial.print(kI); Serial.print(" ");
+  Serial.print(kD); Serial.print(" ");
+
+  Serial.print("   |   ");
+
+  Serial.print(LDR[0]); Serial.print(" ");
+  Serial.print(LDR[1]); Serial.print(" ");
+  Serial.print(LDR[2]); Serial.print(" ");
+  Serial.print(LDR[3]); Serial.print(" ");
+  Serial.print(LDR[4]); Serial.print(" ");
+  Serial.print(LDR[5]); Serial.print(" ");
+  Serial.print(LDR[6]); Serial.print(" ");
+
+  Serial.print("   |   ");
+
+  Serial.print(MxRead); Serial.print(" ");
+  Serial.print(MxIndex); Serial.print(" ");
+  Serial.print(error); Serial.print(" ");
+
+  Serial.print("   |   ");
+
+  Serial.print(M1SpeedtoMotor); Serial.print(" ");
+  Serial.println(M2SpeedtoMotor);
+
+  delay(200); // comment out for actual robot running
+}
